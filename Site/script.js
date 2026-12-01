@@ -430,6 +430,9 @@
         });
       },
       style: (feature) => {
+        if (customStyle && typeof customStyle.styleFn === 'function') {
+          return customStyle.styleFn(feature);
+        }
         let c = defColor;
         if (customStyle && customStyle.classifyBy) {
           const val = feature.properties && feature.properties[customStyle.classifyBy];
@@ -634,7 +637,29 @@
     renderLayersTree();
   }
 
-  function toggleSublayerVisibility(parentItem, subItem, visible) {
+  function restackOrderedParent(parentItem) {
+    if (!parentItem || !parentItem.drawOrderSublayers) return;
+    parentItem.drawOrderSublayers.forEach(s => {
+      if (s.visible && s.leafletLayer && typeof s.leafletLayer.bringToFront === 'function') {
+        s.leafletLayer.bringToFront();
+      }
+    });
+    // Mantém camadas de linhas e pontos ativas acima dos polígonos
+    Object.keys(layerStore).forEach(catKey => {
+      layerStore[catKey].forEach(raw => {
+        const list = raw.isParent ? raw.sublayers : [raw];
+        list.forEach(it => {
+          if (it.visible && it.leafletLayer && (it.geometryType === 'line' || it.geometryType === 'point')) {
+            if (typeof it.leafletLayer.bringToFront === 'function') {
+              it.leafletLayer.bringToFront();
+            }
+          }
+        });
+      });
+    });
+  }
+
+  function toggleSublayerVisibility(parentItem, subItem, visible, skipRestack = false) {
     subItem.visible = visible;
     if (visible) {
       subItem.leafletLayer.addTo(map);
@@ -642,6 +667,9 @@
         subItem.leafletLayer.bringToBack();
       }
       setLayerOpacity(subItem, subItem.opacity);
+      if (!skipRestack && parentItem && parentItem.drawOrderSublayers) {
+        restackOrderedParent(parentItem);
+      }
     } else {
       map.removeLayer(subItem.leafletLayer);
     }
@@ -661,6 +689,23 @@
 
     Object.keys(layerStore).forEach(categoryKey => {
       layerStore[categoryKey].forEach(rawItem => {
+        if (rawItem.isParent && rawItem.groupedLegend) {
+          const anyVisible = rawItem.sublayers.some(s => s.visible);
+          if (!anyVisible) return;
+          hasActive = true;
+          let itemsHtml = '';
+          rawItem.groupedLegend.forEach(({ label: cls, color: col }) => {
+            itemsHtml += `<div class="global-legend-symbol"><span class="global-legend-color-box" style="background:${col}"></span><span>${cls}</span></div>`;
+          });
+          html += `
+            <div class="global-legend-item">
+              <span class="global-legend-title">${rawItem.name}</span>
+              <div class="layer-legend-list">${itemsHtml}</div>
+            </div>
+          `;
+          return;
+        }
+
         const checkList = rawItem.isParent ? rawItem.sublayers : [rawItem];
         checkList.forEach(item => {
           if (!item.visible) return;
@@ -835,8 +880,11 @@
             const targetVisible = e.target.checked;
             item.visible = targetVisible;
             item.sublayers.forEach(sub => {
-              toggleSublayerVisibility(item, sub, targetVisible);
+              toggleSublayerVisibility(item, sub, targetVisible, true);
             });
+            if (targetVisible && item.drawOrderSublayers) {
+              restackOrderedParent(item);
+            }
             renderLayersTree();
           });
 
@@ -1425,6 +1473,90 @@
       }
     } catch (err) {
       console.warn('[Geoportal] Falha ao carregar Módulos por prioridade:', err.message);
+    }
+
+    // 1.6 Carregar Vias (largura) sob "Infraestrutura" (inicia desligada, estreitas por cima das largas)
+    try {
+      let dataVias = null;
+      if (typeof window !== 'undefined' && window.VIAS_RIVIERA_BUFFER_DATA) {
+        dataVias = window.VIAS_RIVIERA_BUFFER_DATA;
+      } else {
+        const respVias = await fetch(`../GeoJSON/Vias_Riviera_buffer_wgs84.geojson?v=${Date.now()}`);
+        if (respVias.ok) {
+          dataVias = await respVias.json();
+        }
+      }
+
+      if (dataVias && dataVias.features) {
+        const rawViasFeatures = dataVias.features || [];
+
+        const VIAS_WIDTH_COLORS = {
+          10: '#729B6F',
+          12: '#8D5A99',
+          15: '#FF9E17',
+          25: '#E77148',
+        };
+
+        const subByWidth = {};
+        for (const w of [25, 15, 12, 10]) {
+          // Mantém exatamente a ordem original das feições do GeoJSON
+          const wFeatures = rawViasFeatures.filter(f => f && f.properties && Number(f.properties.largura_m) === w);
+          if (!wFeatures.length) continue;
+
+          const widthColor = VIAS_WIDTH_COLORS[w];
+          const wGeoJson = {
+            type: 'FeatureCollection',
+            features: wFeatures,
+          };
+
+          subByWidth[w] = createGeoJsonLayerItem(`${w} m`, wGeoJson, false, {
+            color: widthColor,
+            fillOpacity: 1,
+            styleFn: (feature) => {
+              const cor = (feature.properties && feature.properties.cor_via) || widthColor;
+              return {
+                color: cor,
+                fillColor: cor,
+                fillOpacity: 1,
+                weight: 0.5,
+                opacity: 1,
+              };
+            },
+            customPopup: (feature) => {
+              const p = feature.properties || {};
+              return `Via de ${p.largura_m != null ? p.largura_m : w} m`;
+            },
+          });
+        }
+
+        const uiSublayers = [10, 12, 15, 25].map(w => subByWidth[w]).filter(Boolean);
+        const drawOrderSublayers = [25, 15, 12, 10].map(w => subByWidth[w]).filter(Boolean);
+
+        if (uiSublayers.length > 0) {
+          layerStore.infraestrutura.push({
+            id: 'layer-vias-largura-parent',
+            name: 'Vias (largura)',
+            color: '#FF9E17',
+            dotBackground: 'linear-gradient(135deg, #729B6F, #8D5A99, #FF9E17, #E77148)',
+            dotShadow: '0 0 6px rgba(255,158,23,0.6)',
+            isParent: true,
+            expanded: false,
+            visible: false,
+            opacity: 1.0,
+            sublayers: uiSublayers,
+            drawOrderSublayers,
+            groupedLegend: [
+              { label: '10 m', color: '#729B6F' },
+              { label: '12 m', color: '#8D5A99' },
+              { label: '15 m', color: '#FF9E17' },
+              { label: '25 m', color: '#E77148' },
+            ],
+          });
+          renderLayersTree();
+        }
+      }
+    } catch (err) {
+      console.warn('[Geoportal] Falha ao carregar Vias (largura):', err.message);
     }
 
     // 2. Carregar camada de Pontos de Interesse (Independente)
